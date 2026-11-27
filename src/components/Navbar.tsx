@@ -1,12 +1,11 @@
 import React from 'react';
-import { Sparkles, PenTool, BookOpen, History, HelpCircle, Monitor, Type } from 'lucide-react';
+import { PenTool, BookOpen, History, Monitor } from 'lucide-react';
 
 interface NavbarProps {
   onOpenScratchpad: () => void;
   onOpenSamples: () => void;
   onOpenHistory: () => void;
   historyCount: number;
-  aiStatus: { configured: boolean; model: string };
   onNewProblem: () => void;
   isStudying: boolean;
   fontScale: '14pt' | '16pt' | '18pt' | '20pt';
@@ -18,7 +17,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenSamples,
   onOpenHistory,
   historyCount,
-  aiStatus,
   onNewProblem,
   isStudying,
   fontScale,
@@ -75,27 +73,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               {fontScale}
             </span>
           </button>
-
-          {/* AI Status Pill */}
-          <div
-            className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${
-              aiStatus.configured
-                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                : 'bg-amber-50 text-amber-800 border-amber-200'
-            }`}
-            title={
-              aiStatus.configured
-                ? `Đang kết nối mô hình: ${aiStatus.model}`
-                : 'Chưa có khóa API server. Đang chạy ở chế độ trải nghiệm mẫu.'
-            }
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                aiStatus.configured ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
-              }`}
-            />
-            <span>{aiStatus.configured ? 'AI Sư phạm' : 'Chế độ Demo'}</span>
-          </div>
 
           {/* New problem button (if currently in session) */}
           {isStudying && (

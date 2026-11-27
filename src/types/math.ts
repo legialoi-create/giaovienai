@@ -54,6 +54,37 @@ export interface ReinforcementData {
   };
 }
 
+export interface LessonStagePlan {
+  warmup: {
+    duration: string;
+    title: string;
+    teacherActivity: string;
+    studentActivity: string;
+    teacherDialogue: string;
+  };
+  knowledgeFormation: {
+    duration: string;
+    title: string;
+    teacherActivity: string;
+    studentActivity: string;
+    keyConcepts: string[];
+    teacherDialogue: string;
+  };
+  practice: {
+    duration: string;
+    title: string;
+    teacherActivity: string;
+    studentActivity: string;
+  };
+  application: {
+    duration: string;
+    title: string;
+    teacherActivity: string;
+    studentActivity: string;
+    realWorldApplication: string;
+  };
+}
+
 export interface MathAnalysisResult {
   id: string;
   rawInput: string;
@@ -64,6 +95,7 @@ export interface MathAnalysisResult {
   isWellPosed: boolean;
   validationIssue?: string; // Nếu đề thiếu dữ kiện hoặc mờ
   clarificationSuggestions?: string[];
+  lessonPlan?: LessonStagePlan; // Tiến trình dạy học 4 Chặng GDPT 2018 - Công văn 5512
   summary: ProblemSummary;
   steps: PedagogicalStep[];
   fullSolution: FullSolution;

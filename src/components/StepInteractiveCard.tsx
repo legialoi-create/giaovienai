@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   CheckCircle2,
   AlertCircle,
@@ -9,16 +9,16 @@ import {
   Edit3,
   RotateCcw,
   Check,
-  Flame,
   PenTool,
   Volume2,
   VolumeX,
   Send,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { PedagogicalStep, QuestionType } from '../types/math';
+import { PedagogicalStep } from '../types/math';
 import { MathView } from './MathView';
 import { MathSymbolKeyboard } from './MathSymbolKeyboard';
+import { safeFetchJson } from '../utils/api';
 
 interface StepInteractiveCardProps {
   step: PedagogicalStep;
@@ -65,17 +65,28 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
   // Audio Speech state
   const [isSpeaking, setIsSpeaking] = useState(false);
 
+  const isChoiceQuestion =
+    step.questionType === 'multiple_choice' ||
+    step.questionType === 'concept_choice' ||
+    Boolean(step.options && step.options.length > 0);
   const isAnsweredCorrectly = feedback?.isCorrect || step.status === 'completed';
+  const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+
+  // Cancel any active speech when moving steps or unmounting
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   const handleInsertSymbol = (symbol: string) => {
     setCustomInput((prev) => prev + symbol);
   };
 
   const handleSpeak = () => {
-    if (!('speechSynthesis' in window)) {
-      alert('Trình duyệt của bạn không hỗ trợ đọc âm thanh Web Speech.');
-      return;
-    }
+    if (!speechSupported) return;
 
     if (isSpeaking) {
       window.speechSynthesis.cancel();
@@ -83,8 +94,10 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
       return;
     }
 
-    // Strip LaTeX markup for clean audio reading
-    const cleanText = `${step.title}. ${step.question.replace(/\$+/g, '').replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 phần $2').replace(/\\sqrt\{([^}]+)\}/g, 'căn bậc hai của $1')}`;
+    const cleanText = `${step.title}. ${step.question
+      .replace(/\$+/g, '')
+      .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 phần $2')
+      .replace(/\\sqrt\{([^}]+)\}/g, 'căn bậc hai của $1')}`;
     const utterance = new SpeechSynthesisUtterance(cleanText);
     utterance.lang = 'vi-VN';
     utterance.rate = 0.95;
@@ -101,7 +114,7 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
     if (!studentConfusionInput.trim()) return;
     setIsLoadingCustomExplanation(true);
     try {
-      const res = await fetch('/api/math/hint', {
+      const data = await safeFetchJson<{ hint?: string }>('/api/math/hint', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -112,17 +125,17 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
           studentConfusion: studentConfusionInput,
         }),
       });
-      const data = await res.json();
       setCustomAiExplanation(data.hint || 'Hãy kiểm tra lại bước suy luận nhé.');
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setCustomAiExplanation(e?.message || 'Tạm thời chưa thể kết nối trợ lý giải đáp. Em hãy xem lại phần gợi ý bên trên nhé.');
     } finally {
       setIsLoadingCustomExplanation(false);
     }
   };
 
   const handleCheck = async () => {
-    const answerToSubmit = step.questionType === 'multiple_choice' ? selectedOptionId : customInput;
+    const answerToSubmit = isChoiceQuestion ? selectedOptionId : customInput;
     if (!answerToSubmit.trim()) return;
 
     setIsChecking(true);
@@ -135,15 +148,19 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
       });
 
       if (result.isCorrect) {
-        // Trigger celebratory confetti
         confetti({
           particleCount: 50,
           spread: 60,
           origin: { y: 0.7 },
         });
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Check error:', err);
+      setFeedback({
+        isCorrect: false,
+        verdict: 'error',
+        feedbackText: err?.message || 'Không thể kiểm tra câu trả lời lúc này. Vui lòng thử lại.',
+      });
     } finally {
       setIsChecking(false);
     }
@@ -169,18 +186,20 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
 
         <div className="flex items-center gap-2">
           {/* Audio read button */}
-          <button
-            type="button"
-            onClick={handleSpeak}
-            className={`p-1.5 rounded-lg border transition-colors ${
-              isSpeaking
-                ? 'bg-blue-600 text-white border-blue-600 animate-pulse'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-            }`}
-            title={isSpeaking ? 'Dừng đọc âm thanh' : 'Nghe giọng đọc câu hỏi'}
-          >
-            {isSpeaking ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-blue-600" />}
-          </button>
+          {speechSupported && (
+            <button
+              type="button"
+              onClick={handleSpeak}
+              className={`p-1.5 rounded-lg border transition-colors ${
+                isSpeaking
+                  ? 'bg-blue-600 text-white border-blue-600 animate-pulse'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+              }`}
+              title={isSpeaking ? 'Dừng đọc âm thanh' : 'Nghe giọng đọc câu hỏi'}
+            >
+              {isSpeaking ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-blue-600" />}
+            </button>
+          )}
 
           <span className="text-xs font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100">
             Bước {stepIndex + 1} / {totalSteps}
@@ -207,7 +226,7 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
 
       {/* Interactive Answer Area */}
       <div className="space-y-4">
-        {(step.questionType === 'multiple_choice' || step.questionType === 'concept_choice' || (step.options && step.options.length > 0)) ? (
+        {isChoiceQuestion ? (
           /* Multiple Choice / Concept Choice 4 Options (A, B, C, D) */
           <div className="space-y-2.5">
             {step.options?.map((option, optIdx) => {
@@ -338,7 +357,7 @@ export const StepInteractiveCard: React.FC<StepInteractiveCardProps> = ({
           {!isAnsweredCorrectly ? (
             <button
               type="button"
-              disabled={isChecking || (step.questionType === 'multiple_choice' ? !selectedOptionId : !customInput.trim())}
+              disabled={isChecking || (isChoiceQuestion ? !selectedOptionId : !customInput.trim())}
               onClick={handleCheck}
               className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs sm:text-sm font-bold shadow-md shadow-blue-600/20 transition-all flex items-center gap-2 cursor-pointer active:scale-95"
             >

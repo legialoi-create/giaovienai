@@ -19,7 +19,6 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   onClose,
   onCapture,
 }) => {
-  const [stream, setStream] = useState<MediaStream | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isLoading, setIsLoading] = useState(true);
   const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
@@ -28,6 +27,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [isFlashing, setIsFlashing] = useState(false);
   const [tapPosition, setTapPosition] = useState<{ x: number; y: number } | null>(null);
 
+  const streamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -46,77 +46,93 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.08);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        ctx.close().catch(() => {});
+      };
       osc.start();
       osc.stop(ctx.currentTime + 0.08);
-    } catch (e) {
+    } catch {
       // Audio not permitted or supported
     }
   };
 
   const stopStream = () => {
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
-  };
-
-  const startCamera = async (mode: 'environment' | 'user') => {
-    setIsLoading(true);
-    setHasError(false);
-    stopStream();
-
-    try {
-      if (navigator.mediaDevices?.enumerateDevices) {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const videoDevices = devices.filter((d) => d.kind === 'videoinput');
-        setHasMultipleCameras(videoDevices.length > 1);
-      }
-
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('No getUserMedia');
-      }
-
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: mode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-
-      setStream(mediaStream);
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
-        videoRef.current.play().catch((e) => console.warn('Video play error:', e));
-      }
-    } catch (err) {
-      console.warn('Camera stream error:', err);
-      try {
-        const fallbackStream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: false,
-        });
-        setStream(fallbackStream);
-        if (videoRef.current) {
-          videoRef.current.srcObject = fallbackStream;
-          videoRef.current.play();
-        }
-      } catch (e2) {
-        setHasError(true);
-      }
-    } finally {
-      setIsLoading(false);
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
   };
 
   useEffect(() => {
-    if (isOpen) {
-      startCamera(facingMode);
-    } else {
+    if (!isOpen) {
       stopStream();
+      return;
     }
+
+    let cancelled = false;
+
+    const attachStream = (mediaStream: MediaStream) => {
+      if (cancelled) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = mediaStream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = mediaStream;
+        videoRef.current.play().catch((e) => console.warn('Video play error:', e));
+      }
+    };
+
+    const startCamera = async (mode: 'environment' | 'user') => {
+      setIsLoading(true);
+      setHasError(false);
+      stopStream();
+
+      try {
+        if (navigator.mediaDevices?.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          if (!cancelled) {
+            const videoDevices = devices.filter((d) => d.kind === 'videoinput');
+            setHasMultipleCameras(videoDevices.length > 1);
+          }
+        }
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('No getUserMedia');
+        }
+
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: mode },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+        attachStream(mediaStream);
+      } catch (err) {
+        console.warn('Camera stream error:', err);
+        try {
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+          attachStream(fallbackStream);
+        } catch {
+          if (!cancelled) setHasError(true);
+        }
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    };
+
+    void startCamera(facingMode);
+
     return () => {
+      cancelled = true;
       stopStream();
     };
   }, [isOpen, facingMode]);

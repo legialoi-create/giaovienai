@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { AlertCircle, X } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { ProgressBar } from './components/ProgressBar';
 import { ProblemInputSection } from './components/ProblemInputSection';
@@ -11,16 +12,18 @@ import { SummaryCard } from './components/SummaryCard';
 import { StepInteractiveCard } from './components/StepInteractiveCard';
 import { FullSolutionCard } from './components/FullSolutionCard';
 import { ReinforcementCard } from './components/ReinforcementCard';
+import { LessonStageCard } from './components/LessonStageCard';
 import { DocumentUploadModal } from './components/DocumentUploadModal';
 import { ScratchpadModal } from './components/ScratchpadModal';
 import { SampleProblemsModal } from './components/SampleProblemsModal';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { MathAnalysisResult, SessionHistoryItem, SampleProblem } from './types/math';
-import { SAMPLE_PROBLEMS, DEMO_ANALYSES } from './data/sampleProblems';
+import { safeFetchJson } from './utils/api';
 import confetti from 'canvas-confetti';
 
 const STORAGE_KEY_HISTORY = 'toan_tung_buoc_sessions_v1';
 const STORAGE_KEY_FONT_SCALE = 'toan_tung_buoc_font_scale_v1';
+const MAX_HISTORY_ITEMS = 30;
 
 export default function App() {
   // Core state
@@ -32,18 +35,16 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [history, setHistory] = useState<SessionHistoryItem[]>([]);
   const [fontScale, setFontScale] = useState<'14pt' | '16pt' | '18pt' | '20pt'>('14pt');
-
-  // Server & AI configuration status
-  const [aiStatus, setAiStatus] = useState<{ configured: boolean; model: string }>({
-    configured: true,
-    model: 'gemini-3.8-flash',
-  });
+  const [appError, setAppError] = useState<string | null>(null);
 
   // Modals state
   const [isUploadOpen, setIsUploadOpen] = useState<boolean>(false);
+  const [pastedUploadFile, setPastedUploadFile] = useState<File | null>(null);
   const [isScratchpadOpen, setIsScratchpadOpen] = useState<boolean>(false);
   const [isSamplesOpen, setIsSamplesOpen] = useState<boolean>(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
+
+  const analyzeAbortRef = useRef<AbortController | null>(null);
 
   // Apply font size directly to document root (rem scale) whenever fontScale changes
   useEffect(() => {
@@ -57,26 +58,10 @@ export default function App() {
     document.documentElement.style.fontSize = targetSize;
   }, [fontScale]);
 
-  // Load history, font size & check server status on mount
+  // Load saved preferences & history on mount; abort pending requests on unmount
   useEffect(() => {
-    // Check backend status
-    fetch('/api/status')
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.ok) {
-          setAiStatus({
-            configured: data.aiConfigured,
-            model: data.model || 'gemini-3.8-flash',
-          });
-        }
-      })
-      .catch((err) => {
-        console.warn('Backend status check failed:', err);
-      });
-
-    // Load saved font scale
     try {
-      const savedScale = localStorage.getItem(STORAGE_KEY_FONT_SCALE) as any;
+      const savedScale = localStorage.getItem(STORAGE_KEY_FONT_SCALE);
       if (savedScale === '14pt' || savedScale === '16pt' || savedScale === '18pt' || savedScale === '20pt') {
         setFontScale(savedScale);
       } else if (savedScale === 'standard') {
@@ -90,84 +75,103 @@ export default function App() {
       console.error(e);
     }
 
-    // Load saved sessions from localStorage
     try {
       const saved = localStorage.getItem(STORAGE_KEY_HISTORY);
       if (saved) {
-        setHistory(JSON.parse(saved));
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setHistory(parsed.slice(0, MAX_HISTORY_ITEMS));
+        }
       }
     } catch (e) {
       console.error('Failed to load session history:', e);
     }
+
+    return () => {
+      analyzeAbortRef.current?.abort();
+    };
   }, []);
 
-  const handleCycleFontScale = () => {
-    const order: Array<'14pt' | '16pt' | '18pt' | '20pt'> = ['14pt', '16pt', '18pt', '20pt'];
-    const currentIdx = order.indexOf(fontScale);
-    const nextScale = order[(currentIdx + 1) % order.length];
-    setFontScale(nextScale);
-    try {
-      localStorage.setItem(STORAGE_KEY_FONT_SCALE, nextScale);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+  const handleCycleFontScale = useCallback(() => {
+    setFontScale((prev) => {
+      const order: Array<'14pt' | '16pt' | '18pt' | '20pt'> = ['14pt', '16pt', '18pt', '20pt'];
+      const nextScale = order[(order.indexOf(prev) + 1) % order.length];
+      try {
+        localStorage.setItem(STORAGE_KEY_FONT_SCALE, nextScale);
+      } catch (e) {
+        console.error(e);
+      }
+      return nextScale;
+    });
+  }, []);
 
-  // Save history helper
-  const saveSession = (updatedAnalysis: MathAnalysisResult, stepIdx: number, unlocked: boolean) => {
-    const existingIdx = history.findIndex((h) => h.id === updatedAnalysis.id);
-    const historyItem: SessionHistoryItem = {
-      id: updatedAnalysis.id,
-      title: updatedAnalysis.topicLabel || `Bài toán Lớp ${updatedAnalysis.grade}`,
-      grade: updatedAnalysis.grade,
-      topic: updatedAnalysis.topic,
-      topicLabel: updatedAnalysis.topicLabel,
-      problemSnippet: updatedAnalysis.rawInput.slice(0, 100),
-      currentStepIndex: stepIdx,
-      totalSteps: updatedAnalysis.steps.length,
-      isCompleted: unlocked,
-      createdAt: updatedAnalysis.createdAt,
-      updatedAt: Date.now(),
-      analysisData: updatedAnalysis,
-    };
+  // Save history helper (functional update prevents stale closures; capped to MAX_HISTORY_ITEMS)
+  const saveSession = useCallback(
+    (updatedAnalysis: MathAnalysisResult, stepIdx: number, unlocked: boolean) => {
+      const historyItem: SessionHistoryItem = {
+        id: updatedAnalysis.id,
+        title: updatedAnalysis.topicLabel || `Bài toán Lớp ${updatedAnalysis.grade}`,
+        grade: updatedAnalysis.grade,
+        topic: updatedAnalysis.topic,
+        topicLabel: updatedAnalysis.topicLabel,
+        problemSnippet: updatedAnalysis.rawInput.slice(0, 100),
+        currentStepIndex: stepIdx,
+        totalSteps: updatedAnalysis.steps.length,
+        isCompleted: unlocked,
+        createdAt: updatedAnalysis.createdAt,
+        updatedAt: Date.now(),
+        analysisData: updatedAnalysis,
+      };
 
-    let newHistory: SessionHistoryItem[];
-    if (existingIdx >= 0) {
-      newHistory = [...history];
-      newHistory[existingIdx] = historyItem;
-    } else {
-      newHistory = [historyItem, ...history];
-    }
+      setHistory((prevHistory) => {
+        const existingIdx = prevHistory.findIndex((h) => h.id === updatedAnalysis.id);
+        let newHistory: SessionHistoryItem[];
+        if (existingIdx >= 0) {
+          newHistory = [...prevHistory];
+          newHistory[existingIdx] = historyItem;
+        } else {
+          newHistory = [historyItem, ...prevHistory].slice(0, MAX_HISTORY_ITEMS);
+        }
 
-    setHistory(newHistory);
-    try {
-      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(newHistory));
-    } catch (e) {
-      console.warn('Storage quota exceeded:', e);
-    }
-  };
+        try {
+          localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(newHistory));
+        } catch (e) {
+          console.warn('Storage quota exceeded, trimming oldest history entries:', e);
+          try {
+            localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(newHistory.slice(0, 10)));
+          } catch {
+            // Ignore storage errors in restricted contexts
+          }
+        }
+        return newHistory;
+      });
+    },
+    []
+  );
 
-  // Start analysis
-  const handleStartAnalysis = async (customProblem?: string, sampleId?: string) => {
-    const textToAnalyze = (customProblem || problemText).trim();
+  // Start analysis (cancels previous in-flight request to avoid race conditions)
+  const handleStartAnalysis = async (customProblem?: string, sampleId?: string, overrideGrade?: number) => {
+    const textToAnalyze = (customProblem ?? problemText).trim();
     if (!textToAnalyze) return;
 
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+
+    const targetGrade = overrideGrade || grade;
+    setAppError(null);
     setIsAnalyzing(true);
     try {
-      const response = await fetch('/api/math/analyze', {
+      const data = await safeFetchJson<MathAnalysisResult>('/api/math/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           problemText: textToAnalyze,
-          grade,
+          grade: targetGrade,
           sampleId,
         }),
       });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Phân tích bài toán thất bại');
-      }
 
       setAnalysis(data);
       setCurrentStepIndex(0);
@@ -177,10 +181,13 @@ export default function App() {
         saveSession(data, 0, false);
       }
     } catch (error: any) {
+      if (error?.name === 'AbortError') return;
       console.error('Analysis error:', error);
-      alert(error.message || 'Không thể phân tích đề bài. Vui lòng thử lại.');
+      setAppError(error?.message || 'Không thể phân tích đề bài. Vui lòng thử lại.');
     } finally {
-      setIsAnalyzing(false);
+      if (analyzeAbortRef.current === controller) {
+        setIsAnalyzing(false);
+      }
     }
   };
 
@@ -188,15 +195,24 @@ export default function App() {
   const handleSelectSample = (sample: SampleProblem) => {
     setGrade(sample.grade);
     setProblemText(sample.problemText);
-    handleStartAnalysis(sample.problemText, sample.id);
+    handleStartAnalysis(sample.problemText, sample.id, sample.grade);
   };
 
-  // Handle OCR Recognized text
+  // Handle OCR Recognized text from photo / document
   const handleRecognized = (text: string, estimatedGrade?: number) => {
+    const effectiveGrade = estimatedGrade && estimatedGrade >= 1 && estimatedGrade <= 12 ? estimatedGrade : grade;
     setProblemText(text);
     if (estimatedGrade && estimatedGrade >= 1 && estimatedGrade <= 12) {
       setGrade(estimatedGrade);
     }
+    // AUTO-START ANALYSIS IMMEDIATELY TO DISPLAY 4-CHẶNG LESSON PLAN
+    handleStartAnalysis(text, undefined, effectiveGrade);
+  };
+
+  // Handle direct image paste from the main textarea -> open upload modal & immediately OCR
+  const handlePasteImageFile = (file: File) => {
+    setPastedUploadFile(file);
+    setIsUploadOpen(true);
   };
 
   // Check current step answer
@@ -204,21 +220,19 @@ export default function App() {
     if (!analysis) throw new Error('Không có bài toán nào');
     const currentStep = analysis.steps[currentStepIndex];
 
-    const response = await fetch('/api/math/check-step', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        problemText: analysis.formattedProblem,
-        grade: analysis.grade,
-        step: currentStep,
-        studentAnswer: answer,
-      }),
-    });
-
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.error || 'Lỗi kiểm tra câu trả lời');
-    }
+    const data = await safeFetchJson<{ isCorrect: boolean; verdict: string; feedback: string }>(
+      '/api/math/check-step',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          problemText: analysis.formattedProblem,
+          grade: analysis.grade,
+          step: currentStep,
+          studentAnswer: answer,
+        }),
+      }
+    );
 
     if (data.isCorrect) {
       const updatedSteps = [...analysis.steps];
@@ -249,7 +263,7 @@ export default function App() {
     if (currentStepIndex + 1 < analysis.steps.length) {
       const nextIdx = currentStepIndex + 1;
       const updatedSteps = [...analysis.steps];
-      updatedSteps[nextIdx].status = 'active';
+      updatedSteps[nextIdx] = { ...updatedSteps[nextIdx], status: 'active' };
       const updatedAnalysis = { ...analysis, steps: updatedSteps };
       setAnalysis(updatedAnalysis);
       setCurrentStepIndex(nextIdx);
@@ -264,7 +278,6 @@ export default function App() {
         origin: { y: 0.6 },
       });
 
-      // Smooth scroll to the unlocked solution card
       setTimeout(() => {
         document.getElementById('full-solution-section')?.scrollIntoView({
           behavior: 'smooth',
@@ -290,6 +303,7 @@ export default function App() {
 
   // Resume a session from history
   const handleSelectHistorySession = (session: SessionHistoryItem) => {
+    setAppError(null);
     if (session.analysisData) {
       setGrade(session.grade);
       setProblemText(session.analysisData.rawInput);
@@ -315,17 +329,22 @@ export default function App() {
 
   // Delete a single session from history
   const handleDeleteHistorySession = (sessionId: string) => {
-    const updated = history.filter((item) => item.id !== sessionId);
-    setHistory(updated);
-    try {
-      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated));
-    } catch (e) {
-      console.error(e);
-    }
+    setHistory((prev) => {
+      const updated = prev.filter((item) => item.id !== sessionId);
+      try {
+        localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated));
+      } catch (e) {
+        console.error(e);
+      }
+      return updated;
+    });
   };
 
   // Reset to input fresh problem
   const handleNewProblem = () => {
+    analyzeAbortRef.current?.abort();
+    setIsAnalyzing(false);
+    setAppError(null);
     setAnalysis(null);
     setCurrentStepIndex(0);
     setIsUnlocked(false);
@@ -352,7 +371,6 @@ export default function App() {
         onOpenSamples={() => setIsSamplesOpen(true)}
         onOpenHistory={() => setIsHistoryOpen(true)}
         historyCount={history.length}
-        aiStatus={aiStatus}
         onNewProblem={handleNewProblem}
         isStudying={!!analysis}
         fontScale={fontScale}
@@ -361,6 +379,24 @@ export default function App() {
 
       {/* Main Container */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+        {/* In-App Dismissible Error Banner (Replaces window.alert) */}
+        {appError && (
+          <div className="p-4 bg-rose-50 border border-rose-200 text-rose-900 rounded-2xl text-xs sm:text-sm flex items-start justify-between gap-3 shadow-xs">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+              <span className="font-medium leading-relaxed">{appError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAppError(null)}
+              className="p-1 rounded-lg hover:bg-rose-100 text-rose-600 transition-colors cursor-pointer shrink-0"
+              title="Đóng thông báo"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* Progress Bar (Visible during study session) */}
         {analysis && (
           <ProgressBar
@@ -381,6 +417,7 @@ export default function App() {
             onStartAnalysis={() => handleStartAnalysis()}
             isLoading={isAnalyzing}
             onOpenUpload={() => setIsUploadOpen(true)}
+            onPasteImageFile={handlePasteImageFile}
             onOpenSamples={() => setIsSamplesOpen(true)}
             onSelectSample={handleSelectSample}
           />
@@ -395,6 +432,7 @@ export default function App() {
               onStartAnalysis={() => handleStartAnalysis()}
               isLoading={isAnalyzing}
               onOpenUpload={() => setIsUploadOpen(true)}
+              onPasteImageFile={handlePasteImageFile}
               onOpenSamples={() => setIsSamplesOpen(true)}
               onSelectSample={handleSelectSample}
               validationIssue={analysis.validationIssue}
@@ -404,6 +442,13 @@ export default function App() {
         ) : (
           /* View Mode 3: Active Socratic Learning Session */
           <div className="space-y-6">
+            {/* 4-Stage Pedagogical Lesson Plan (Chặng 1: Khởi động, Chặng 2: Kiến thức mới...) */}
+            <LessonStageCard
+              lessonPlan={analysis.lessonPlan}
+              topicLabel={analysis.topicLabel}
+              grade={analysis.grade}
+            />
+
             {/* Summary & Original Problem */}
             <SummaryCard
               formattedProblem={analysis.formattedProblem}
@@ -415,7 +460,7 @@ export default function App() {
             {/* Active Pedagogical Step (One question at a time) */}
             {analysis.steps[currentStepIndex] && (
               <StepInteractiveCard
-                key={currentStepIndex}
+                key={`${analysis.id}-${currentStepIndex}`}
                 step={analysis.steps[currentStepIndex]}
                 stepIndex={currentStepIndex}
                 totalSteps={totalStepsCount}
@@ -466,9 +511,14 @@ export default function App() {
       {/* Modals & Drawers */}
       <DocumentUploadModal
         isOpen={isUploadOpen}
-        onClose={() => setIsUploadOpen(false)}
+        onClose={() => {
+          setIsUploadOpen(false);
+          setPastedUploadFile(null);
+        }}
         onRecognized={handleRecognized}
         currentGrade={grade}
+        initialFile={pastedUploadFile}
+        onInitialFileConsumed={() => setPastedUploadFile(null)}
       />
 
       <ScratchpadModal

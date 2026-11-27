@@ -15,12 +15,15 @@ import {
 } from 'lucide-react';
 import { MathView } from './MathView';
 import { CameraScannerModal } from './CameraScannerModal';
+import { safeFetchJson } from '../utils/api';
 
 interface DocumentUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   onRecognized: (text: string, estimatedGrade?: number) => void;
   currentGrade: number;
+  initialFile?: File | null;
+  onInitialFileConsumed?: () => void;
 }
 
 export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
@@ -28,6 +31,8 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
   onClose,
   onRecognized,
   currentGrade,
+  initialFile,
+  onInitialFileConsumed,
 }) => {
   const [selectedFile, setSelectedFile] = useState<{
     name: string;
@@ -49,7 +54,7 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
   const [isCameraOpen, setIsCameraOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const handleFileRef = useRef<(file: File) => void>(() => {});
 
   // Countdown timer effect
   useEffect(() => {
@@ -82,7 +87,7 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
                     `anh-dan-${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.png`,
                     { type: file.type || 'image/png' }
                   );
-            handleFile(namedFile);
+            handleFileRef.current(namedFile);
             return;
           }
         }
@@ -92,6 +97,14 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
   }, [isOpen]);
+
+  // Auto-process pasted file passed from main problem box
+  useEffect(() => {
+    if (isOpen && initialFile) {
+      handleFileRef.current(initialFile);
+      onInitialFileConsumed?.();
+    }
+  }, [isOpen, initialFile, onInitialFileConsumed]);
 
   if (!isOpen) return null;
 
@@ -208,9 +221,12 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
     }
   };
 
+  handleFileRef.current = handleFile;
+
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) handleFile(file);
+    e.target.value = '';
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -225,7 +241,13 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
     setParseResult(null);
 
     try {
-      const res = await fetch('/api/math/parse-file', {
+      const data = await safeFetchJson<{
+        formattedText: string;
+        estimatedGrade: number;
+        topicLabel: string;
+        isClear: boolean;
+        note?: string;
+      }>('/api/math/parse-file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -236,32 +258,14 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
         }),
       });
 
-      let data: any;
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        data = await res.json();
-      } else {
-        const rawText = await res.text();
-        console.warn('Non-JSON response:', rawText.slice(0, 200));
-        throw new Error(
-          res.status === 413
-            ? 'Ảnh có kích thước quá lớn, vui lòng chụp lại hoặc chọn ảnh khác.'
-            : 'Máy chủ phản hồi không đúng định dạng. Vui lòng thử lại.'
-        );
-      }
-
-      if (!res.ok) {
-        if (data.isRateLimit && data.retryDelay) {
-          setCountdown(data.retryDelay);
-        }
-        throw new Error(data.error || 'Trích xuất đề bài thất bại');
-      }
-
       setParseResult(data);
       setEditableText(data.formattedText);
     } catch (err: any) {
       console.error('File parsing error:', err);
-      setError(err.message || 'Không thể trích xuất đề toán từ tệp tin. Vui lòng kiểm tra lại tệp.');
+      if (err?.isRateLimit && err?.retryDelay) {
+        setCountdown(err.retryDelay);
+      }
+      setError(err?.message || 'Không thể trích xuất đề toán từ tệp tin. Vui lòng kiểm tra lại tệp.');
     } finally {
       setIsProcessing(false);
     }
@@ -332,15 +336,6 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.txt,image/*"
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                />
-                <input
-                  id="mobile-camera-capture-input"
-                  ref={cameraInputRef}
-                  type="file"
-                  accept="image/*"
-                  capture="environment"
                   onChange={handleFileInputChange}
                   className="hidden"
                 />

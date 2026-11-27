@@ -7,6 +7,36 @@ interface MathViewProps {
   inline?: boolean;
 }
 
+const MAX_KATEX_CACHE = 300;
+const katexCache = new Map<string, string>();
+
+function renderKatexCached(math: string, displayMode: boolean): string {
+  const trimmed = math.trim();
+  const key = `${displayMode ? 'D' : 'I'}:${trimmed}`;
+  const cached = katexCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const rendered = katex.renderToString(trimmed, {
+    displayMode,
+    throwOnError: false,
+    strict: false,
+  });
+  if (katexCache.size >= MAX_KATEX_CACHE) {
+    const oldestKey = katexCache.keys().next().value;
+    if (oldestKey !== undefined) katexCache.delete(oldestKey);
+  }
+  katexCache.set(key, rendered);
+  return rendered;
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
  * Automatically wraps unescaped LaTeX math formulas or symbols with $...$
  * so that students always see formatted math instead of raw LaTeX code.
@@ -14,7 +44,6 @@ interface MathViewProps {
 function autoFormatLatex(text: string): string {
   if (!text) return '';
 
-  // If the entire text starts with LaTeX environment or is a single raw formula without $
   const trimmed = text.trim();
   if (
     !trimmed.includes('$') &&
@@ -38,8 +67,6 @@ function autoFormatLatex(text: string): string {
     return `$${trimmed}$`;
   }
 
-  // Auto-wrap standalone LaTeX patterns like \frac{...}{...}, \sqrt{...}, \Delta, \pm, \le, \ge, \neq
-  // only if they are not already inside $...$
   let processed = text;
 
   // Protect existing $$...$$ and $...$
@@ -54,7 +81,6 @@ function autoFormatLatex(text: string): string {
 
   // Auto-wrap unescaped LaTeX commands and formulas
   processed = processed.replace(/(\\[a-zA-Z]+(?:\{[^{}]*\}|\[[^\[\]]*\])*)/g, (match) => {
-    // Exclude basic markdown escaped characters if any
     return `$${match}$`;
   });
 
@@ -64,57 +90,61 @@ function autoFormatLatex(text: string): string {
   return processed;
 }
 
-export const MathView: React.FC<MathViewProps> = ({ content, className = '', inline = false }) => {
+const MathViewComponent: React.FC<MathViewProps> = ({ content, className = '', inline = false }) => {
   const renderedHtml = useMemo(() => {
     if (!content) return '';
 
     try {
       let text = autoFormatLatex(content);
+      const renderedSegments: string[] = [];
+      const stash = (html: string) => {
+        renderedSegments.push(html);
+        return `___RENDERED_SEG_${renderedSegments.length - 1}___`;
+      };
 
       // 1. Replace display math $$...$$
       text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, math) => {
         try {
-          const rendered = katex.renderToString(math.trim(), {
-            displayMode: true,
-            throwOnError: false,
-            strict: false,
-          });
-          return `<div class="math-block-container my-3 py-1 text-center overflow-x-auto select-text">${rendered}</div>`;
+          const rendered = renderKatexCached(math, true);
+          return stash(`<div class="math-block-container my-3 py-1 text-center overflow-x-auto select-text">${rendered}</div>`);
         } catch {
-          return `<div class="my-2 text-center text-slate-700 font-mono">${math}</div>`;
+          return stash(`<div class="my-2 text-center text-slate-700 font-mono">${escapeHtml(math)}</div>`);
         }
       });
 
       // 2. Replace inline math $...$
       text = text.replace(/\$([^\$\n]+?)\$/g, (_, math) => {
         try {
-          const rendered = katex.renderToString(math.trim(), {
-            displayMode: false,
-            throwOnError: false,
-            strict: false,
-          });
-          return `<span class="inline-math px-1 py-0.5 text-slate-900 font-medium">${rendered}</span>`;
+          const rendered = renderKatexCached(math, false);
+          return stash(`<span class="inline-math px-1 py-0.5 text-slate-900 font-medium">${rendered}</span>`);
         } catch {
-          return `<span class="font-mono text-slate-800">${math}</span>`;
+          return stash(`<span class="font-mono text-slate-800">${escapeHtml(math)}</span>`);
         }
       });
 
-      // 3. Format basic markdown: **bold**, *italic*
+      // 3. Safely escape remaining plain text (preserves math inequalities like x < 5 and prevents HTML injection)
+      text = escapeHtml(text);
+
+      // 4. Format basic markdown: **bold**, *italic*
       text = text.replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-slate-900">$1</strong>');
       text = text.replace(/\*([^*]+)\*/g, '<em class="italic text-slate-800">$1</em>');
 
-      // 4. Split into paragraphs and line breaks
+      // 5. Restore rendered KaTeX segments
+      const restore = (s: string) =>
+        s.replace(/___RENDERED_SEG_(\d+)___/g, (_, idx) => renderedSegments[parseInt(idx, 10)] || '');
+
       if (inline) {
-        return text;
+        return restore(text);
       }
 
       text = text
         .split('\n\n')
         .map((paragraph) => {
-          if (paragraph.startsWith('<div class="math-block-container"')) {
-            return paragraph;
+          const restored = restore(paragraph);
+          if (restored.startsWith('<div class="math-block-container"')) {
+            return restored;
           }
-          const formatted = paragraph.replace(/\n/g, '<br/>');
+          const formatted = restored.replace(/\n/g, '<br/>');
           return `<div class="mb-2 leading-relaxed">${formatted}</div>`;
         })
         .join('');
@@ -122,7 +152,7 @@ export const MathView: React.FC<MathViewProps> = ({ content, className = '', inl
       return text;
     } catch (e) {
       console.warn('KaTeX render warning:', e);
-      return content;
+      return escapeHtml(content);
     }
   }, [content, inline]);
 
@@ -142,3 +172,6 @@ export const MathView: React.FC<MathViewProps> = ({ content, className = '', inl
     />
   );
 };
+
+export const MathView = React.memo(MathViewComponent);
+

@@ -2,25 +2,51 @@ import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import mammoth from 'mammoth';
 import { DEMO_ANALYSES } from './src/data/sampleProblems';
 import { areMathAnswersEquivalent, normalizeMathString } from './src/utils/mathNormalizer';
+import { geminiModelManager } from './server/geminiModelManager';
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-const MODEL_NAME = process.env.GEMINI_MODEL_NAME || 'gemini-3.1-flash-lite';
-const CANDIDATE_MODELS = [
-  'gemini-3.1-flash-lite',
-  'gemini-flash-latest',
-  'gemini-3.7-flash',
-  'gemini-3.8-flash',
-];
 
-// Helper delay
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Bounded LRU cache for repeated math problem analyses (saves free-tier quota & boosts speed)
+const ANALYSIS_CACHE_MAX = 50;
+const ANALYSIS_CACHE_TTL_MS = 30 * 60 * 1000;
+const analysisCache = new Map<string, { data: any; expiresAt: number }>();
+
+function getAnalysisCacheKey(grade: number, problemText: string): string {
+  return `${grade}::${problemText.trim().replace(/\s+/g, ' ').toLowerCase()}`;
+}
+
+function getCachedAnalysis(key: string): any | null {
+  const entry = analysisCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    analysisCache.delete(key);
+    return null;
+  }
+  // Refresh LRU recency
+  analysisCache.delete(key);
+  analysisCache.set(key, entry);
+  return entry.data;
+}
+
+function setCachedAnalysis(key: string, data: any): void {
+  if (analysisCache.has(key)) {
+    analysisCache.delete(key);
+  } else if (analysisCache.size >= ANALYSIS_CACHE_MAX) {
+    const oldestKey = analysisCache.keys().next().value;
+    if (oldestKey) analysisCache.delete(oldestKey);
+  }
+  analysisCache.set(key, {
+    data,
+    expiresAt: Date.now() + ANALYSIS_CACHE_TTL_MS,
+  });
+}
 
 // Middleware
 app.use(express.json({ limit: '50mb' }));
@@ -30,11 +56,9 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 function safelyParseAiJson(rawText: string, fallbackObject: any = {}): any {
   if (!rawText || !rawText.trim()) return fallbackObject;
   let text = rawText.trim();
-  // Strip code block fences ```json ... ``` or ``` ... ```
   if (text.startsWith('```')) {
     text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   }
-  // If there is preamble text before the first '{', find it
   const firstBrace = text.indexOf('{');
   const lastBrace = text.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
@@ -48,20 +72,39 @@ function safelyParseAiJson(rawText: string, fallbackObject: any = {}): any {
   }
 }
 
-// Helper to get GoogleGenAI client
-function getGenAIClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.trim() === '' || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
+// Shared default 4-stage lesson plan builder (CV 5512 - GDPT 2018)
+function buildDefaultLessonPlan(topicLabel: string, keyFormulas?: string[]) {
+  const safeTopic = topicLabel || 'bài học';
+  return {
+    warmup: {
+      duration: '5 - 7 phút',
+      title: 'Chặng 1: Khởi động - Tình huống mâu thuẫn thực tế',
+      teacherActivity: `Chiếu hình ảnh hoặc nêu tình huống thực tế đời sống liên quan đến ${safeTopic}. Đặt câu hỏi kích thích tư duy.`,
+      studentActivity: 'Quan sát, phát hiện vấn đề cần giải quyết, nảy sinh nhu cầu học tập kiến thức mới.',
+      teacherDialogue: `"Các em hãy quan sát tình huống thực tế này. Làm thế nào để giải quyết vấn đề nhanh và chính xác nhất? Chúng ta cùng nhau khám phá quy luật toán học hôm nay nhé!"`,
     },
-  });
+    knowledgeFormation: {
+      duration: '12 - 15 phút',
+      title: 'Chặng 2: Hình thành kiến thức mới - Khám phá quy luật',
+      teacherActivity: 'Hướng dẫn học sinh khai thác mối liên hệ giữa các đại lượng, phát biểu định lý và quy tắc toán học.',
+      studentActivity: 'Thảo luận nhóm, phát hiện quy luật, ghi nhận công thức trọng tâm vào vở.',
+      keyConcepts: keyFormulas && keyFormulas.length > 0 ? keyFormulas : ['Quy tắc toán học cơ bản'],
+      teacherDialogue: `"Các em có nhận xét gì về mối quan hệ giữa các đại lượng vừa tìm được? Hãy cùng nêu công thức tổng quát!"`,
+    },
+    practice: {
+      duration: '15 - 20 phút',
+      title: 'Chặng 3: Luyện tập - Từng bước tư duy gợi mở (Socratic)',
+      teacherActivity: 'Giao nhiệm vụ giải bài toán qua từng bước gợi mở, quan sát và hỗ trợ học sinh khi gặp khó khăn.',
+      studentActivity: 'Tự suy luận trả lời từng bước, đối chiếu kết quả, phát hiện và sửa chữa sai lầm.',
+    },
+    application: {
+      duration: '5 - 8 phút',
+      title: 'Chặng 4: Vận dụng & Mở rộng - Kết nối thực tiễn',
+      teacherActivity: 'Nêu bài toán mở rộng trong đời sống thực tiễn và giao bài tập nghiên cứu tại nhà.',
+      studentActivity: 'Liên hệ bài toán vào tình huống thực tế đời sống và hoàn thành phần tự luyện.',
+      realWorldApplication: 'Vận dụng định lý và công thức vừa học để tính toán trong các tình huống thực tiễn đời sống.',
+    },
+  };
 }
 
 // Detailed pedagogical guidelines per grade level according to Vietnam GDPT 2018
@@ -187,6 +230,7 @@ function generatePedagogicalFallbackAnalysis(problemText: string, grade: number)
     topic,
     topicLabel,
     isWellPosed: true,
+    lessonPlan: buildDefaultLessonPlan(topicLabel, keyFormulas),
     summary: {
       given: [
         'Dữ kiện được trích xuất từ đề bài: ' + problemText.slice(0, 100) + '...',
@@ -388,37 +432,10 @@ function generatePedagogicalFallbackAnalysis(problemText: string, grade: number)
   };
 }
 
-// Resilient API Call with Multi-Model Fallback & Transient Retry Backoff
-async function callGeminiWithFallback(ai: GoogleGenAI, requestPayload: any) {
-  let lastError: any = null;
-  const uniqueModels = Array.from(new Set(CANDIDATE_MODELS.filter(Boolean)));
-
-  for (let round = 1; round <= 2; round++) {
-    for (let attempt = 0; attempt < uniqueModels.length; attempt++) {
-      const model = uniqueModels[attempt];
-      try {
-        const response = await ai.models.generateContent({
-          ...requestPayload,
-          model,
-        });
-        return response;
-      } catch (err: any) {
-        lastError = err;
-        const errMsg = err?.message || String(err);
-
-        if (
-          errMsg.includes('503') ||
-          errMsg.includes('429') ||
-          errMsg.includes('high demand') ||
-          errMsg.includes('RESOURCE_EXHAUSTED') ||
-          errMsg.includes('overloaded')
-        ) {
-          await sleep(300 * round);
-        }
-      }
-    }
-  }
-  throw lastError;
+// Resilient API Call via Automatic Free Gemini Model Manager
+async function callGeminiWithFallback(requestPayload: { contents: any; config?: Record<string, any> }) {
+  const { response } = await geminiModelManager.generateContentWithAutoFreeModel(requestPayload);
+  return response;
 }
 
 // Format error response safely
@@ -495,14 +512,35 @@ Bạn là "TOÁN TỪNG BƯỚC" - Chuyên gia Sư phạm Toán học chuẩn m�
    - Sử dụng công thức toán chuẩn đặt trong $...$ hoặc $$...$$.
 `;
 
-// API: Health / System Status
-app.get('/api/status', (req: Request, res: Response) => {
-  const ai = getGenAIClient();
+// API: Health / System Status & Auto-Discovered Free Gemini Models
+app.get('/api/status', async (req: Request, res: Response) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  if (forceRefresh) {
+    await geminiModelManager.discoverFreeModels(true);
+  }
+  const status = geminiModelManager.getStatus();
   res.json({
     ok: true,
-    aiConfigured: !!ai,
-    model: MODEL_NAME,
+    aiConfigured: status.configured,
+    model: status.activeModel,
+    candidateModels: status.candidateModels,
+    discoveredFreeModels: status.discoveredFreeModels,
+    lastDiscoveryAt: status.lastDiscoveryAt,
+    discoverySource: status.discoverySource,
     time: new Date().toISOString(),
+  });
+});
+
+// API: Trigger immediate refresh of free Gemini models from Google
+app.post('/api/models/refresh', async (_req: Request, res: Response) => {
+  await geminiModelManager.discoverFreeModels(true);
+  const status = geminiModelManager.getStatus();
+  res.json({
+    ok: true,
+    model: status.activeModel,
+    candidateModels: status.candidateModels,
+    discoveredFreeModels: status.discoveredFreeModels,
+    lastDiscoveryAt: status.lastDiscoveryAt,
   });
 });
 
@@ -534,7 +572,7 @@ app.post('/api/math/parse-file', async (req: Request, res: Response) => {
       }
     }
 
-    const ai = getGenAIClient();
+    const ai = geminiModelManager.getClient();
     if (!ai) {
       if (isDocx && rawDocxText && rawDocxText.trim()) {
         return res.json({
@@ -619,7 +657,7 @@ Hãy đọc kỹ tài liệu chứa đề toán này và trích xuất thông ti
       };
     }
 
-    const response = await callGeminiWithFallback(ai, {
+    const response = await callGeminiWithFallback({
       contents: promptContents,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION_PEDAGOGY,
@@ -669,7 +707,7 @@ Hãy đọc kỹ tài liệu chứa đề toán này và trích xuất thông ti
     }
 
     const errInfo = formatErrorMessage(error);
-    res.status(errInfo.isRateLimit ? 429 : 400).json({
+    res.status(errInfo.isRateLimit ? 429 : 502).json({
       error: errInfo.error || 'Không thể trích xuất đề toán từ ảnh chụp. Vui lòng chụp lại ảnh rõ nét hơn.',
       isRateLimit: errInfo.isRateLimit,
       retryDelay: errInfo.retryDelay,
@@ -685,7 +723,7 @@ app.post('/api/math/ocr', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Thiếu dữ liệu ảnh base64' });
     }
 
-    const ai = getGenAIClient();
+    const ai = geminiModelManager.getClient();
     if (!ai) {
       return res.status(503).json({
         error: 'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Bạn có thể chọn Bài mẫu để trải nghiệm.',
@@ -695,7 +733,7 @@ app.post('/api/math/ocr', async (req: Request, res: Response) => {
 
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
 
-    const response = await callGeminiWithFallback(ai, {
+    const response = await callGeminiWithFallback({
       contents: {
         parts: [
           {
@@ -739,7 +777,13 @@ Hãy đọc kỹ hình ảnh chứa đề toán này và trích xuất thông ti
       throw new Error('Không nhận được phản hồi từ AI OCR');
     }
 
-    const parsed = JSON.parse(resultText);
+    const parsed = safelyParseAiJson(resultText, {
+      formattedText: 'Không thể nhận diện nội dung rõ ràng từ ảnh này.',
+      estimatedGrade: gradeHint || 9,
+      topic: 'algebra',
+      topicLabel: 'Đại số 9',
+      isClear: false,
+    });
     res.json(parsed);
   } catch (error: any) {
     console.error('Lỗi OCR:', error);
@@ -762,7 +806,7 @@ app.post('/api/math/analyze', async (req: Request, res: Response) => {
       return res.json(DEMO_ANALYSES[sampleId]);
     }
 
-    const ai = getGenAIClient();
+    const ai = geminiModelManager.getClient();
     if (!ai) {
       // If no API key, check if text matches sample or return informative mock/error
       const foundDemoKey = Object.keys(DEMO_ANALYSES).find((key) =>
@@ -779,6 +823,16 @@ app.post('/api/math/analyze', async (req: Request, res: Response) => {
     }
 
     const targetGrade = parseInt(String(grade), 10) || 9;
+    const cacheKey = getAnalysisCacheKey(targetGrade, problemText);
+    const cached = getCachedAnalysis(cacheKey);
+    if (cached) {
+      return res.json({
+        ...cached,
+        id: 'analysis-' + Date.now(),
+        createdAt: Date.now(),
+      });
+    }
+
     const gradeRule = getGradePedagogicalGuidelines(targetGrade);
 
     const prompt = `
@@ -830,7 +884,7 @@ CÁC YÊU CẦU THIẾT KẾ SƯ PHẠM CHI TIẾT (SOCRATIC PEDAGOGY):
 5. Củng cố kiến thức (reinforcement): Ghi nhớ vàng, 2-3 bẫy sai lầm hay gặp, và 1 bài tập tương tự có gợi ý + đáp số.
 `;
 
-    const response = await callGeminiWithFallback(ai, {
+    const response = await callGeminiWithFallback({
       contents: prompt,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION_PEDAGOGY,
@@ -945,7 +999,7 @@ CÁC YÊU CẦU THIẾT KẾ SƯ PHẠM CHI TIẾT (SOCRATIC PEDAGOGY):
       },
     });
 
-    const parsedData = JSON.parse(response.text || '{}');
+    const parsedData = safelyParseAiJson(response.text || '{}', {});
     const result = {
       ...parsedData,
       id: 'analysis-' + Date.now(),
@@ -953,6 +1007,10 @@ CÁC YÊU CẦU THIẾT KẾ SƯ PHẠM CHI TIẾT (SOCRATIC PEDAGOGY):
       createdAt: Date.now(),
       isDemo: false,
     };
+
+    if (!result.lessonPlan) {
+      result.lessonPlan = buildDefaultLessonPlan(result.topicLabel, result.summary?.keyFormulas);
+    }
 
     // Ensure step 1 is active, others pending
     if (result.steps && result.steps.length > 0) {
@@ -964,8 +1022,20 @@ CÁC YÊU CẦU THIẾT KẾ SƯ PHẠM CHI TIẾT (SOCRATIC PEDAGOGY):
       }
     }
 
+    if (result.isWellPosed && Array.isArray(result.steps) && result.steps.length > 0) {
+      setCachedAnalysis(cacheKey, result);
+    }
+
     res.json(result);
   } catch (error: any) {
+    console.error('Lỗi phân tích đề toán:', error?.message || error);
+    const errMsg = String(error?.message || error || '');
+    if (errMsg.toLowerCase().includes('api_key_invalid') || errMsg.toLowerCase().includes('api key not valid')) {
+      return res.status(401).json({
+        error: 'Khóa GEMINI_API_KEY trên máy chủ không hợp lệ. Vui lòng kiểm tra lại cấu hình.',
+        isRateLimit: false,
+      });
+    }
     try {
       const targetGrade = parseInt(String(req.body.grade), 10) || 9;
       const fallbackResult = generatePedagogicalFallbackAnalysis(req.body.problemText || '', targetGrade);
@@ -1058,7 +1128,7 @@ app.post('/api/math/check-step', async (req: Request, res: Response) => {
     }
 
     // 3. Fallback to Gemini AI for natural language reasoning / complex open answers
-    const ai = getGenAIClient();
+    const ai = geminiModelManager.getClient();
     if (!ai) {
       return res.json({
         isCorrect: true,
@@ -1108,7 +1178,7 @@ NGUYÊN TẮC CHẤM CHUẨN SƯ PHẠM:
 `;
 
     try {
-      const response = await callGeminiWithFallback(ai, {
+      const response = await callGeminiWithFallback({
         contents: prompt,
         config: {
           systemInstruction: SYSTEM_INSTRUCTION_PEDAGOGY,
@@ -1126,7 +1196,12 @@ NGUYÊN TẮC CHẤM CHUẨN SƯ PHẠM:
         },
       });
 
-      const parsed = JSON.parse(response.text || '{}');
+      const parsed = safelyParseAiJson(response.text || '{}', {
+        isCorrect: true,
+        verdict: 'correct',
+        feedback: 'Bạn đã hoàn thành bước suy luận này rất tốt!',
+        encouragement: 'Tiến lên bước tiếp theo nào!',
+      });
       return res.json(parsed);
     } catch (aiErr: any) {
       console.warn('AI check fallback on step evaluation:', aiErr?.message);
@@ -1150,7 +1225,7 @@ app.post('/api/math/hint', async (req: Request, res: Response) => {
   try {
     const { problemText, grade, step, hintTier, studentConfusion } = req.body;
 
-    const ai = getGenAIClient();
+    const ai = geminiModelManager.getClient();
     if (!ai) {
       if (hintTier === 1) return res.json({ hint: step.hintTier1 || 'Hãy quan sát kỹ giả thiết đã cho.' });
       if (hintTier === 2) return res.json({ hint: step.hintTier2 || 'Nhớ lại công thức liên quan.' });
@@ -1179,7 +1254,7 @@ Bước hiện tại:
 Hãy đưa ra lời giải thích / gợi ý chuẩn mực theo mức độ ${hintTier}, ngắn gọn, dễ hiểu, TUYỆT ĐỐI chỉ dùng kiến thức của Lớp ${targetGrade}, dùng KaTeX nếu có công thức.
 `;
 
-    const response = await callGeminiWithFallback(ai, {
+    const response = await callGeminiWithFallback({
       contents: prompt,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION_PEDAGOGY,
@@ -1224,7 +1299,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { maxAge: '1d' }));
     app.get('*', (req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
@@ -1232,6 +1307,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[TOAN TUNG BUOC] Server dang chay tren cong ${PORT}`);
+    // Pre-warm live free Gemini model discovery in background
+    void geminiModelManager.discoverFreeModels(false);
   });
 }
 

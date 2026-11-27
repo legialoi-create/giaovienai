@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Sparkles, Upload, BookOpen, AlertCircle, ArrowRight, FileText, FileType, Image as ImageIcon, RotateCcw, Clipboard } from 'lucide-react';
+import { Sparkles, Upload, BookOpen, AlertCircle, ArrowRight, RotateCcw } from 'lucide-react';
 import { GradeSelector } from './GradeSelector';
 import { MathSymbolKeyboard } from './MathSymbolKeyboard';
 import { MathView } from './MathView';
@@ -14,6 +14,7 @@ interface ProblemInputSectionProps {
   onStartAnalysis: () => void;
   isLoading: boolean;
   onOpenUpload: () => void;
+  onPasteImageFile?: (file: File) => void;
   onOpenSamples: () => void;
   onSelectSample: (problem: SampleProblem) => void;
   validationIssue?: string;
@@ -28,6 +29,7 @@ export const ProblemInputSection: React.FC<ProblemInputSectionProps> = ({
   onStartAnalysis,
   isLoading,
   onOpenUpload,
+  onPasteImageFile,
   onOpenSamples,
   onSelectSample,
   validationIssue,
@@ -42,10 +44,24 @@ export const ProblemInputSection: React.FC<ProblemInputSectionProps> = ({
 
     for (let i = 0; i < items.length; i++) {
       if (items[i].type.indexOf('image') !== -1 || items[i].kind === 'file') {
-        // Intercept image paste and open upload modal for automatic math OCR
-        e.preventDefault();
-        onOpenUpload();
-        return;
+        const file = items[i].getAsFile();
+        if (file) {
+          e.preventDefault();
+          const namedFile =
+            file.name && file.name !== 'image.png'
+              ? file
+              : new File(
+                  [file],
+                  `anh-dan-${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.png`,
+                  { type: file.type || 'image/png' }
+                );
+          if (onPasteImageFile) {
+            onPasteImageFile(namedFile);
+          } else {
+            onOpenUpload();
+          }
+          return;
+        }
       }
     }
   };
